@@ -25,12 +25,20 @@ license: MIT
    rvizcam orbit --frame base_link --dist 6.0 --out orbit.png
    ```
 
-3. **Compare before/after tuning**:
+3. **Place points, goals, poses, and visual markers**:
+   ```bash
+   rvizcam point 2.5 -1.0 0.0 --frame map --show --label "WP1"
+   rvizcam goal 4.0 1.5 --yaw 90 --frame map
+   rvizcam pose 0.0 0.0 --yaw 0 --frame map
+   rvizcam marker 1.0 2.0 0.5 --color cyan --label "Target"
+   ```
+
+4. **Compare before/after tuning**:
    ```bash
    rvizcam diff before_costmap.png after_costmap.png --out diff.png
    ```
 
-4. **Close cleanly**:
+5. **Close cleanly**:
    ```bash
    rvizcam close
    ```

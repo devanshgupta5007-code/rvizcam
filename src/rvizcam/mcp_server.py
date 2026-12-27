@@ -89,6 +89,71 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "rvizcam_point",
+        "description": "Publish a PointStamped onto RViz2 (/clicked_point) and optionally drop a visible sphere/text marker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number", "default": 0.0},
+                "frame": {"type": "string"},
+                "topic": {"type": "string", "default": "/clicked_point"},
+                "show": {"type": "boolean", "default": False},
+                "label": {"type": "string"},
+                "color": {"type": "string", "default": "red"},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "rvizcam_goal",
+        "description": "Publish a 2D Goal Pose (PoseStamped) onto /goal_pose (Nav2).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "yaw": {"type": "number", "default": 0.0},
+                "frame": {"type": "string"},
+                "topic": {"type": "string", "default": "/goal_pose"},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "rvizcam_pose",
+        "description": "Publish a 2D Pose Estimate (PoseWithCovarianceStamped) onto /initialpose (AMCL/SLAM).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "yaw": {"type": "number", "default": 0.0},
+                "frame": {"type": "string"},
+                "topic": {"type": "string", "default": "/initialpose"},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "rvizcam_marker",
+        "description": "Place a visible sphere/label marker (or clear all markers) in RViz2.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "default": 0.0},
+                "y": {"type": "number", "default": 0.0},
+                "z": {"type": "number", "default": 0.0},
+                "frame": {"type": "string"},
+                "id": {"type": "integer", "default": 0},
+                "color": {"type": "string", "default": "red"},
+                "label": {"type": "string"},
+                "clear": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "rvizcam_close",
         "description": "Close the active RViz2 session.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -172,6 +237,42 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         argv = ["shot"]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
+    elif name == "rvizcam_point":
+        argv = ["point", str(args["x"]), str(args["y"]), str(args.get("z", 0.0))]
+        if args.get("frame"):
+            argv.extend(["--frame", str(args["frame"])])
+        if args.get("topic"):
+            argv.extend(["--topic", str(args["topic"])])
+        if args.get("show"):
+            argv.append("--show")
+        if args.get("label"):
+            argv.extend(["--label", str(args["label"])])
+        if args.get("color"):
+            argv.extend(["--color", str(args["color"])])
+    elif name == "rvizcam_goal":
+        argv = ["goal", str(args["x"]), str(args["y"]), "--yaw", str(args.get("yaw", 0.0))]
+        if args.get("frame"):
+            argv.extend(["--frame", str(args["frame"])])
+        if args.get("topic"):
+            argv.extend(["--topic", str(args["topic"])])
+    elif name == "rvizcam_pose":
+        argv = ["pose", str(args["x"]), str(args["y"]), "--yaw", str(args.get("yaw", 0.0))]
+        if args.get("frame"):
+            argv.extend(["--frame", str(args["frame"])])
+        if args.get("topic"):
+            argv.extend(["--topic", str(args["topic"])])
+    elif name == "rvizcam_marker":
+        argv = ["marker", str(args.get("x", 0.0)), str(args.get("y", 0.0)), str(args.get("z", 0.0))]
+        if args.get("frame"):
+            argv.extend(["--frame", str(args["frame"])])
+        if "id" in args:
+            argv.extend(["--id", str(args["id"])])
+        if args.get("color"):
+            argv.extend(["--color", str(args["color"])])
+        if args.get("label"):
+            argv.extend(["--label", str(args["label"])])
+        if args.get("clear"):
+            argv.append("--clear")
     elif name == "rvizcam_close":
         argv = ["close"]
     else:

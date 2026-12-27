@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rvizcam"
-version = "0.1.0"
+version = "0.2.0"
 description = "Portable RViz2 camera CLI, static and live ROS 2 .rviz auditor, and stdio MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
