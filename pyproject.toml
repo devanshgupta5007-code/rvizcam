@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rvizcam"
+version = "0.1.0"
+description = "Portable RViz2 camera CLI, static and live ROS 2 .rviz auditor, and stdio MCP server."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Devansh Gupta", email = "devanshgupta5007@gmail.com" },
+]
+keywords = ["rviz", "rviz2", "ros2", "robotics", "visualization", "cli", "mcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+rvizcam = "rvizcam.cli:main"
+rvizcheck = "rvizcam.check:main"
+rvizcam-mcp = "rvizcam.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/devanshgupta5007-code/rvizcam"
+Repository = "https://github.com/devanshgupta5007-code/rvizcam"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rvizcam"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

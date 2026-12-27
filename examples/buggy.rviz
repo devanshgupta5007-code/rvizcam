@@ -1,0 +1,23 @@
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Enabled: true
+      Name: OldROS1Grid
+    - Class: rviz_default_plugins/LaserScan
+      Enabled: true
+      Name: BrokenScan
+      Topic:
+        Reliability Policy: Reliable
+        Value: ""
+    - Class: rviz_default_plugins/Map
+      Enabled: true
+      Name: BrokenScan
+      Topic:
+        Value: /my map
+  Global Options:
+    Fixed Frame: ""
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Distance: 8.0

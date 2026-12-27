@@ -1,0 +1,305 @@
+"""rvizcheck: Static and live ROS 2 .rviz configuration auditor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from rvizcam import __version__
+from rvizcam.config import load_config, parse_cmd_value, resolve_target
+from rvizcam.rviz_yaml import (
+    RvizDisplay,
+    extract_displays,
+    get_fixed_frame,
+    load_rviz_yaml,
+)
+
+# Display classes that require a non-empty ROS topic when enabled
+TOPIC_REQUIRED_CLASSES = {
+    "rviz_default_plugins/LaserScan",
+    "rviz_default_plugins/PointCloud",
+    "rviz_default_plugins/PointCloud2",
+    "rviz_default_plugins/Map",
+    "rviz_default_plugins/Path",
+    "rviz_default_plugins/Odometry",
+    "rviz_default_plugins/Image",
+    "rviz_default_plugins/Camera",
+    "rviz_default_plugins/Marker",
+    "rviz_default_plugins/MarkerArray",
+    "rviz_default_plugins/Pose",
+    "rviz_default_plugins/PoseArray",
+    "rviz_default_plugins/Polygon",
+    "rviz_default_plugins/Range",
+    "rviz_default_plugins/RobotModel",
+}
+
+# Known ROS 1 plugin prefixes that fail to load in RViz2
+ROS1_CLASS_PREFIXES = ("rviz/",)
+
+
+@dataclass
+class Issue:
+    kind: str
+    message: str
+
+
+@dataclass
+class AuditReport:
+    rviz_path: str
+    fixed_frame: str
+    display_count: int
+    enabled_displays: int
+    live_checked: bool
+    issues: list[Issue]
+
+    @property
+    def issue_count(self) -> int:
+        return len(self.issues)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rviz_path": self.rviz_path,
+            "fixed_frame": self.fixed_frame,
+            "display_count": self.display_count,
+            "enabled_displays": self.enabled_displays,
+            "live_checked": self.live_checked,
+            "issue_count": self.issue_count,
+            "issues": [asdict(i) for i in self.issues],
+        }
+
+
+def _check_static(
+    data: dict[str, Any],
+    fixed_frame: str,
+    displays: list[RvizDisplay],
+    issues: list[Issue],
+) -> None:
+    if not fixed_frame:
+        issues.append(Issue("MISSING_FIXED_FRAME", "Global Options -> Fixed Frame is empty"))
+
+    if not displays:
+        issues.append(Issue("NO_DISPLAYS", "Visualization Manager has no displays configured"))
+
+    seen_names: set[str] = set()
+    for disp in displays:
+        if disp.name:
+            if disp.name in seen_names:
+                issues.append(Issue("DUPLICATE_DISPLAY", f"Duplicate display name: '{disp.name}'"))
+            else:
+                seen_names.add(disp.name)
+
+        if disp.class_name.startswith(ROS1_CLASS_PREFIXES):
+            issues.append(
+                Issue(
+                    "ROS1_PLUGIN",
+                    f"Display '{disp.name}' uses ROS 1 class '{disp.class_name}' "
+                    f"(use 'rviz_default_plugins/...' for RViz2)",
+                )
+            )
+
+        if disp.enabled and disp.class_name in TOPIC_REQUIRED_CLASSES:
+            if not disp.topic:
+                issues.append(
+                    Issue(
+                        "MISSING_TOPIC",
+                        f"Enabled display '{disp.name}' ({disp.class_name}) has an empty topic",
+                    )
+                )
+            elif " " in disp.topic:
+                issues.append(
+                    Issue(
+                        "INVALID_TOPIC",
+                        f"Display '{disp.name}' topic contains whitespace: '{disp.topic}'",
+                    )
+                )
+
+    # Check camera view class for ROS 1 leftovers
+    vm = data.get("Visualization Manager") or {}
+    cur_view = (vm.get("Views") or {}).get("Current") or {}
+    vcls = str(cur_view.get("Class") or "")
+    if vcls.startswith(ROS1_CLASS_PREFIXES):
+        issues.append(
+            Issue(
+                "ROS1_PLUGIN",
+                f"Current View uses ROS 1 class '{vcls}' (use 'rviz_default_plugins/...')",
+            )
+        )
+
+
+def _run_ros2_cmd(launcher: list[str] | None, *args: str, timeout: float = 6.0) -> str | None:
+    cmd = [*(launcher or []), "ros2", *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def parse_topic_qos_reliability(topic_info_text: str) -> list[str]:
+    """Extract publisher Reliability QoS values from `ros2 topic info -v <topic>` output."""
+    rels: list[str] = []
+    in_pub = False
+    for line in topic_info_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Endpoint type:"):
+            in_pub = "PUBLISHER" in stripped.upper()
+        elif in_pub and stripped.startswith("Reliability:"):
+            val = stripped.split(":", 1)[1].strip().upper()
+            rels.append(val)
+    return rels
+
+
+def _check_live_ros2(
+    fixed_frame: str,
+    displays: list[RvizDisplay],
+    issues: list[Issue],
+    launcher: list[str] | None = None,
+) -> None:
+    topics_out = _run_ros2_cmd(launcher, "topic", "list")
+    if topics_out is None:
+        issues.append(
+            Issue("ROS2_UNREACHABLE", "Could not run `ros2 topic list` (check ROS 2 env or --launcher)")
+        )
+        return
+
+    active_topics = {ln.strip() for ln in topics_out.splitlines() if ln.strip()}
+
+    for disp in displays:
+        if not disp.enabled or not disp.topic:
+            continue
+        topic_norm = disp.topic if disp.topic.startswith("/") else f"/{disp.topic}"
+        if topic_norm not in active_topics and disp.topic not in active_topics:
+            issues.append(
+                Issue(
+                    "INACTIVE_TOPIC",
+                    f"Display '{disp.name}' subscribes to '{topic_norm}', which is not in active ROS 2 topics",
+                )
+            )
+            continue
+
+        # Check publisher vs RViz subscriber QoS compatibility (BEST_EFFORT pub vs RELIABLE sub)
+        info_out = _run_ros2_cmd(launcher, "topic", "info", "-v", topic_norm)
+        if not info_out:
+            continue
+        pub_rels = parse_topic_qos_reliability(info_out)
+        sub_rel = (disp.reliability or "Reliable").strip().upper().replace(" ", "_")
+        if pub_rels and sub_rel == "RELIABLE" and all("BEST_EFFORT" in r for r in pub_rels):
+            issues.append(
+                Issue(
+                    "QOS_MISMATCH",
+                    f"Display '{disp.name}' ({topic_norm}) expects RELIABLE, "
+                    "but active publisher(s) are BEST_EFFORT (RViz2 will show nothing)",
+                )
+            )
+
+    # Check if Fixed Frame appears in TF topics if /tf or /tf_static exist
+    if fixed_frame and ("/tf" in active_topics or "/tf_static" in active_topics):
+        tf_out = _run_ros2_cmd(launcher, "topic", "echo", "--once", "/tf_static", timeout=3.0) or ""
+        tf_dyn = _run_ros2_cmd(launcher, "topic", "echo", "--once", "/tf", timeout=3.0) or ""
+        combined = tf_out + "\n" + tf_dyn
+        if combined.strip():
+            frames = set(re.findall(r"(?:frame_id|child_frame_id):\s*['\"]?([^'\"\s]+)", combined))
+            if frames and fixed_frame not in frames:
+                issues.append(
+                    Issue(
+                        "MISSING_TF_FRAME",
+                        f"Fixed Frame '{fixed_frame}' not found in sampled /tf or /tf_static frames",
+                    )
+                )
+
+
+def audit_rviz(
+    rviz_path: str | Path,
+    *,
+    live: bool = False,
+    launcher: list[str] | None = None,
+) -> AuditReport:
+    """Audit an RViz2 .rviz file statically, and optionally against a live ROS 2 graph."""
+    path = Path(rviz_path).resolve()
+    data = load_rviz_yaml(path)
+    fixed_frame = get_fixed_frame(data)
+    displays = extract_displays(data)
+    enabled_count = sum(1 for d in displays if d.enabled)
+
+    issues: list[Issue] = []
+    _check_static(data, fixed_frame, displays, issues)
+    if live:
+        _check_live_ros2(fixed_frame, displays, issues, launcher=launcher)
+
+    return AuditReport(
+        rviz_path=str(path),
+        fixed_frame=fixed_frame,
+        display_count=len(displays),
+        enabled_displays=enabled_count,
+        live_checked=live,
+        issues=issues,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="rvizcheck",
+        description="Static and live ROS 2 auditor for RViz2 (.rviz) configurations.",
+    )
+    ap.add_argument("--version", action="version", version=f"rvizcheck {__version__}")
+    ap.add_argument("target", help="Path to .rviz file or profile name from config.toml")
+    ap.add_argument("--config", help="Path to custom config.toml")
+    ap.add_argument(
+        "--live",
+        action="store_true",
+        help="Also verify topics, QoS reliability compatibility, and TF frames against a live ROS 2 graph",
+    )
+    ap.add_argument("--launcher", default=None, help="Wrapper command prefix for ros2")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Print report as JSON")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    rviz_path, prof = resolve_target(args.target, cfg)
+    launcher = (
+        parse_cmd_value(args.launcher)
+        if args.launcher is not None
+        else (prof.launcher if (prof and prof.launcher) else cfg.launcher)
+    )
+
+    try:
+        report = audit_rviz(rviz_path, live=args.live, launcher=launcher or None)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"=== rvizcheck: {Path(report.rviz_path).name} ({report.rviz_path}) ===")
+        print(
+            f"Fixed Frame: {report.fixed_frame or '<none>'} | "
+            f"Displays: {report.enabled_displays}/{report.display_count} enabled | "
+            f"Live: {'yes' if report.live_checked else 'no'} | "
+            f"Issues: {report.issue_count}"
+        )
+        for iss in report.issues:
+            print(f"  [{iss.kind}] {iss.message}")
+
+    return 1 if report.issue_count > 0 else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
