@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import select
 import shutil
 import signal
 import subprocess
@@ -19,6 +21,7 @@ from rvizcam.backends import (
 )
 from rvizcam.config import RvizcamConfig, get_shot_dir, get_state_file, resolve_target
 from rvizcam.rviz_yaml import (
+    apply_display_overrides,
     load_rviz_yaml,
     patch_orbit_view,
     patch_top_view,
@@ -49,6 +52,46 @@ def build_rviz_cmd(launcher: list[str] | None, rviz_file: str, *, headless: bool
             raise RuntimeError("rvizcam: --headless requires `xvfb-run` installed on the host.")
         return ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", *base]
     return base
+
+
+def _start_xvfb(resolution: str = "1280x800x24", timeout: float = 5.0) -> tuple[subprocess.Popen[bytes], str]:
+    if shutil.which("Xvfb") is None:
+        raise RuntimeError("rvizcam: --headless requires `Xvfb` installed on the host.")
+    r_fd, w_fd = os.pipe()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(w_fd), "-screen", "0", resolution, "-nolisten", "tcp"],
+            pass_fds=(w_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while b"\n" not in buf and time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([r_fd], [], [], remaining)
+            if not ready:
+                break
+            chunk = os.read(r_fd, 64)
+            if not chunk:
+                break
+            buf += chunk
+        disp_num = buf.decode("ascii", errors="ignore").strip().splitlines()
+        if not disp_num or not disp_num[0].isdigit():
+            raise RuntimeError("rvizcam: Xvfb failed to start and report a display.")
+        return proc, f":{disp_num[0]}"
+    except Exception:
+        if proc is not None:
+            close_pid(proc.pid)
+        raise
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        os.close(r_fd)
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -92,15 +135,26 @@ def open_session(
     cwd_override: str | None = None,
     timeout: float = 25.0,
     headless: bool = False,
+    software_gl: bool = False,
+    preserve_ws: bool = False,
     rviz_override: str | None = None,
 ) -> dict[str, Any]:
     """Start an RViz2 session for a .rviz config or named profile."""
-    close_session(quiet=True)
-
     rviz_path, prof = resolve_target(target, cfg)
     active_rviz = rviz_override or rviz_path
     if not os.path.isfile(active_rviz):
         raise FileNotFoundError(f"rvizcam: .rviz file not found: {active_rviz}")
+
+    prev_state = load_state()
+    if headless:
+        close_session(quiet=True)
+        prev_ws: str | None = None
+    elif preserve_ws:
+        prev_ws = prev_state.get("prev_ws")
+        close_session(quiet=True, restore_ws=False)
+    else:
+        close_session(quiet=True)
+        prev_ws = switch_workspace(ws)
 
     launcher = (
         launcher_override
@@ -113,53 +167,71 @@ def open_session(
     env = os.environ.copy()
     if prof and prof.env:
         env.update(prof.env)
+    if software_gl:
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
 
-    prev_ws = None if headless else switch_workspace(ws)
     shot_dir = get_shot_dir()
     shot_dir.mkdir(parents=True, exist_ok=True)
     log_path = shot_dir / "session.log"
 
-    cmd = build_rviz_cmd(launcher, active_rviz, headless=headless)
-    with log_path.open("w", encoding="utf-8") as logf:
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            cwd=cwd,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
+    xvfb_pid: int | None = None
+    display: str | None = None
     win: str | None = None
     ready = False
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(
-                f"rvizcam: RViz2 exited early (code {proc.returncode}). See {log_path}"
-            )
+    try:
         if headless:
-            time.sleep(2.5)
-            ready = True
-            break
-        win = find_rviz_window(ws) or find_rviz_window()
-        if win:
-            time.sleep(max(1.5, cfg.settle_time))
-            ready = True
-            break
-        time.sleep(0.5)
+            xvfb_proc, display = _start_xvfb()
+            xvfb_pid = xvfb_proc.pid
+            env["DISPLAY"] = display
 
-    if not ready:
-        close_pid(proc.pid)
-        raise TimeoutError(
-            f"rvizcam: timed out after {timeout:.0f}s waiting for RViz2. See {log_path}"
-        )
+        cmd = build_rviz_cmd(launcher, active_rviz, headless=False)
+        with log_path.open("w", encoding="utf-8") as logf:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                cwd=cwd,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"rvizcam: RViz2 exited early (code {proc.returncode}). See {log_path}"
+                )
+            win = (
+                find_rviz_window(display=display)
+                if headless
+                else (find_rviz_window(ws) or find_rviz_window())
+            )
+            if win:
+                time.sleep(max(1.5, cfg.settle_time))
+                ready = True
+                break
+            time.sleep(0.5)
+
+        if not ready:
+            close_pid(proc.pid)
+            raise TimeoutError(
+                f"rvizcam: timed out after {timeout:.0f}s waiting for RViz2. See {log_path}"
+            )
+    except Exception:
+        if xvfb_pid:
+            close_pid(xvfb_pid)
+        if prev_ws:
+            restore_workspace(prev_ws)
+        raise
 
     state: dict[str, Any] = {
         "target": target,
         "rviz": rviz_path,
         "active_rviz": active_rviz,
         "headless": headless,
+        "software_gl": software_gl,
+        "display": display,
+        "xvfb_pid": xvfb_pid,
         "ws": str(ws) if (ws is not None and not headless) else None,
         "prev_ws": prev_ws,
         "launcher": launcher,
@@ -173,7 +245,7 @@ def open_session(
     return state
 
 
-def close_session(*, quiet: bool = False) -> bool:
+def close_session(*, quiet: bool = False, restore_ws: bool = True) -> bool:
     st = load_state()
     pid = st.get("pid")
     closed = False
@@ -181,22 +253,35 @@ def close_session(*, quiet: bool = False) -> bool:
         close_pid(int(pid))
         closed = True
 
-    if st.get("launcher") and find_rviz_window(st.get("ws")):
-        subprocess.run(
-            [*st["launcher"], "pkill", "-f", "rviz2"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=5.0,
-        )
+    display = st.get("display")
+    active_rviz = st.get("active_rviz") or st.get("rviz")
+    if st.get("launcher") and find_rviz_window(st.get("ws"), display=display):
+        pattern = f"rviz2.*{re.escape(str(active_rviz))}" if active_rviz else "rviz2"
+        try:
+            subprocess.run(
+                [*st["launcher"], "pkill", "-f", pattern],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
         time.sleep(0.6)
         closed = True
 
-    if st.get("prev_ws"):
+    xvfb_pid = st.get("xvfb_pid")
+    if xvfb_pid and is_pid_alive(int(xvfb_pid)):
+        close_pid(int(xvfb_pid))
+        closed = True
+
+    if restore_ws and st.get("prev_ws"):
         restore_workspace(str(st["prev_ws"]))
     if st:
         st["pid"] = None
         st["win"] = None
+        st["xvfb_pid"] = None
+        st["display"] = None
         save_state(st)
     return closed
 
@@ -204,7 +289,10 @@ def close_session(*, quiet: bool = False) -> bool:
 def get_status() -> dict[str, Any]:
     st = load_state()
     pid = st.get("pid")
-    win = find_rviz_window(st.get("ws")) or find_rviz_window()
+    display = st.get("display")
+    win = find_rviz_window(st.get("ws"), display=display)
+    if not win and not display:
+        win = find_rviz_window()
     st["alive"] = bool(is_pid_alive(pid) or win)
     st["win"] = win
     return st
@@ -220,6 +308,11 @@ def apply_view_and_capture(
     backend_override: str | None = None,
     launcher_override: list[str] | None = None,
     crop_panels: bool = True,
+    only: list[str] | None = None,
+    hide: list[str] | None = None,
+    fixed_frame: str | None = None,
+    hide_panels: bool = False,
+    ensure_marker_topic: str | None = None,
 ) -> str:
     """Patch the active .rviz YAML with a new camera view, reopen RViz2, and capture PNG."""
     base_rviz = state.get("rviz")
@@ -231,8 +324,20 @@ def apply_view_and_capture(
         patched = patch_orbit_view(data, **view_params)
     elif view_mode == "top":
         patched = patch_top_view(data, **view_params)
+    elif view_mode == "keep":
+        patched = data
     else:
         raise ValueError(f"rvizcam: unsupported view mode '{view_mode}'")
+
+    if only or hide or fixed_frame or hide_panels or ensure_marker_topic:
+        patched = apply_display_overrides(
+            patched,
+            only=only,
+            hide=hide,
+            fixed_frame=fixed_frame,
+            hide_panels=hide_panels,
+            ensure_marker_topic=ensure_marker_topic,
+        )
 
     shot_dir = get_shot_dir()
     shot_dir.mkdir(parents=True, exist_ok=True)
@@ -248,9 +353,14 @@ def apply_view_and_capture(
         backend_override=backend_override or state.get("backend"),
         cwd_override=state.get("cwd"),
         headless=bool(state.get("headless", False)),
+        software_gl=bool(state.get("software_gl", False)),
+        preserve_ws=True,
         rviz_override=str(tmp_rviz),
     )
-    st2["last_view"] = {"mode": view_mode, "params": view_params}
+    if view_mode != "keep":
+        st2["last_view"] = {"mode": view_mode, "params": view_params}
+    elif state.get("last_view"):
+        st2["last_view"] = state["last_view"]
     save_state(st2)
     return capture(
         st2,
@@ -277,6 +387,7 @@ def capture(
         backend=backend,
         ws=state.get("ws"),
         crop_panels=crop_panels,
+        display=state.get("display"),
     )
     state["last_backend"] = used_backend
     if win:

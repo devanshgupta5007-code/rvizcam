@@ -81,3 +81,53 @@ def test_diff_turntable_and_mcp(tmp_path: Path):
     assert called is not None and called["result"]["isError"] is False
     data = json.loads(called["result"]["content"][0]["text"])
     assert data["issue_count"] == 0
+
+
+def test_mcp_ping_parse_error_system_exit_and_return_image(tmp_path: Path, monkeypatch, capsys):
+    import io
+
+    from rvizcam.mcp_server import _run_cli_captured
+    from rvizcam.mcp_server import main as mcp_main
+
+    monkeypatch.setenv("RVIZCAM_CACHE_DIR", str(tmp_path / "cache"))
+
+    ping = handle_request({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {}})
+    assert ping == {"jsonrpc": "2.0", "id": 9, "result": {}}
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("{not json\n"))
+    assert mcp_main([]) == 0
+    err_resp = json.loads(capsys.readouterr().out.strip())
+    assert err_resp["error"]["code"] == -32700
+
+    rc, msg = _run_cli_captured(["list"])
+    assert rc == 1 and "no active" in msg
+
+    save_state({"rviz": str(REPO_ROOT / "examples" / "demo.rviz"), "launcher": ["box", "--"]})
+    listed = handle_request(
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "rvizcam_list", "arguments": {}}}
+    )
+    assert listed is not None and listed["result"]["isError"] is False
+    assert json.loads(listed["result"]["content"][0]["text"])["fixed_frame"] == "map"
+
+    img_path = tmp_path / "shot.png"
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(img_path)
+    with patch("rvizcam.cli.capture", return_value=str(img_path)):
+        shot = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "rvizcam_shot", "arguments": {"return_image": True}},
+            }
+        )
+    assert shot is not None and shot["result"]["isError"] is False
+    assert shot["result"]["content"][1]["type"] == "image"
+    assert shot["result"]["content"][1]["mimeType"] == "image/png"
+
+    tools_resp = handle_request({"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": {}})
+    names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert {"rvizcam_look", "rvizcam_diff", "rvizcam_reload", "rvizcam_status"} <= names
+
+    with patch("rvizcam.cli.open_session", return_value={"pid": 42}) as mock_open:
+        assert cli_main(["reload", "--launcher", ""]) == 0
+    assert mock_open.call_args.kwargs["launcher_override"] == []

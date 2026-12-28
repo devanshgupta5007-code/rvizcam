@@ -36,39 +36,83 @@ def _is_x11(display: str | None = None) -> bool:
     return bool(display or os.environ.get("DISPLAY"))
 
 
+def _find_hypr_client(ws: str | int | None = None) -> dict | None:
+    if not (_is_hyprland() and _has_cmd("hyprctl")):
+        return None
+    try:
+        clients = json.loads(
+            subprocess.check_output(
+                ["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL
+            )
+        )
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    title_hit: dict | None = None
+    for c in clients:
+        if ws is not None and str((c.get("workspace") or {}).get("id")) != str(ws):
+            continue
+        cls = (c.get("class") or "").lower()
+        title = c.get("title") or ""
+        if "rviz2" in cls:
+            return c
+        if title_hit is None and "RViz" in title:
+            title_hit = c
+    return title_hit
+
+
 def find_rviz_window(ws: str | int | None = None, display: str | None = None) -> str | None:
     """Find a running RViz2 window ID using the active desktop's tool if available."""
-    if not display and _is_hyprland() and _has_cmd("hypruse"):
-        try:
-            out = subprocess.check_output(
-                ["hypruse", "desktop"], text=True, stderr=subprocess.DEVNULL
-            )
-        except (subprocess.SubprocessError, OSError):
-            out = ""
-        for line in out.splitlines():
-            if "RViz" in line or "rviz" in line.lower():
-                parts = line.split()
-                if len(parts) < 2:
-                    continue
-                if ws is None or (len(parts) > 3 and parts[2] == "ws" and parts[3] == str(ws)):
-                    return parts[1]
+    if not display and _is_hyprland():
+        client = _find_hypr_client(ws)
+        if client and client.get("address"):
+            return str(client["address"])
+        if _has_cmd("hypruse"):
+            try:
+                out = subprocess.check_output(
+                    ["hypruse", "desktop"], text=True, stderr=subprocess.DEVNULL
+                )
+            except (subprocess.SubprocessError, OSError):
+                out = ""
+            for line in out.splitlines():
+                if "RViz" in line:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    if ws is None or (len(parts) > 3 and parts[2] == "ws" and parts[3] == str(ws)):
+                        return parts[1]
 
     if _is_x11(display) and _has_cmd("xdotool"):
         env = os.environ.copy()
         if display:
             env["DISPLAY"] = display
-        try:
-            out = subprocess.check_output(
-                ["xdotool", "search", "--name", "RViz"],
-                text=True,
-                env=env,
-                stderr=subprocess.DEVNULL,
-            )
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            if lines:
-                return lines[-1]
-        except (subprocess.SubprocessError, OSError):
-            pass
+        for args in (("--class", "rviz2"), ("--name", "RViz")):
+            try:
+                out = subprocess.check_output(
+                    ["xdotool", "search", *args],
+                    text=True,
+                    env=env,
+                    stderr=subprocess.DEVNULL,
+                )
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                if not lines:
+                    continue
+                if args == ("--class", "rviz2"):
+                    return lines[-1]
+                # xdotool --name matches case-insensitively; re-check title to skip rvizcam terminals.
+                for wid in reversed(lines):
+                    try:
+                        title = subprocess.check_output(
+                            ["xdotool", "getwindowname", wid],
+                            text=True,
+                            env=env,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if "RViz" in title:
+                            return wid
+                    except (subprocess.SubprocessError, OSError):
+                        continue
+            except (subprocess.SubprocessError, OSError):
+                pass
 
     return None
 
@@ -161,20 +205,12 @@ def capture_grim(out_path: Path, crop_panels: bool = True) -> bool:
     raw = out_path.with_suffix(".raw.png") if crop_panels else out_path
     geom: str | None = None
 
-    if _is_hyprland() and _has_cmd("hyprctl"):
-        try:
-            clients = json.loads(
-                subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
-            )
-            for c in clients:
-                if "rviz" in (c.get("title") or "").lower():
-                    at = c.get("at") or [0, 0]
-                    sz = c.get("size") or [0, 0]
-                    if sz[0] > 0 and sz[1] > 0:
-                        geom = f"{at[0]},{at[1]} {sz[0]}x{sz[1]}"
-                        break
-        except (subprocess.SubprocessError, OSError, ValueError):
-            geom = None
+    client = _find_hypr_client()
+    if client:
+        at = client.get("at") or [0, 0]
+        sz = client.get("size") or [0, 0]
+        if sz[0] > 0 and sz[1] > 0:
+            geom = f"{at[0]},{at[1]} {sz[0]}x{sz[1]}"
 
     cmd = ["grim", "-g", geom, str(raw)] if geom else ["grim", str(raw)]
     try:
@@ -247,10 +283,10 @@ def capture_import(
         env["DISPLAY"] = display
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw = out_path.with_suffix(".raw.png") if crop_panels else out_path
-    win = find_rviz_window(display=display) or "root"
+    win = find_rviz_window(display=display)
     try:
         subprocess.run(
-            ["import", "-window", win, str(raw)],
+            ["import", "-window", win or "root", str(raw)],
             check=True,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -259,8 +295,10 @@ def capture_import(
     except (subprocess.SubprocessError, OSError):
         return False
 
-    if crop_panels:
+    if crop_panels and win:
         _crop_rviz_panels(raw, out_path)
+    elif raw != out_path and raw.exists():
+        os.replace(raw, out_path)
     return out_path.is_file() and out_path.stat().st_size > 0
 
 

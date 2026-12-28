@@ -99,10 +99,11 @@ def stitch_turntable(
         list_file = dest.parent / f".rvizcam_frames_{dest.stem}.txt"
         try:
             dur = 1.0 / max(1, fps)
-            lines = [f"file '{Path(fp).resolve()}'\nduration {dur:.4f}\n" for fp in frame_paths]
-            lines.append(f"file '{Path(frame_paths[-1]).resolve()}'\n")
+            escaped = [str(Path(fp).resolve()).replace("'", "'\\''") for fp in frame_paths]
+            lines = [f"file '{ep}'\nduration {dur:.4f}\n" for ep in escaped]
+            lines.append(f"file '{escaped[-1]}'\n")
             list_file.write_text("".join(lines), encoding="utf-8")
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     ffmpeg,
                     "-y",
@@ -118,10 +119,14 @@ def stitch_turntable(
                     "yuv420p",
                     str(dest),
                 ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120.0,
             )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"rvizcam: ffmpeg failed ({proc.returncode}): {err}")
         finally:
             if list_file.exists():
                 list_file.unlink()

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from rvizcam import __version__
 from rvizcam.backends import VALID_BACKENDS
@@ -26,10 +32,12 @@ from rvizcam.publish import (
     publish_point,
 )
 from rvizcam.rviz_yaml import (
+    apply_display_overrides,
     camera_look_to_orbit,
     extract_displays,
     get_fixed_frame,
     load_rviz_yaml,
+    save_rviz_yaml,
 )
 from rvizcam.session import (
     apply_view_and_capture,
@@ -48,12 +56,35 @@ def _launcher_arg(args: argparse.Namespace) -> list[str] | None:
 
 
 def _crop_flag(args: argparse.Namespace, cfg: RvizcamConfig) -> bool:
-    if getattr(args, "no_crop", False):
+    if getattr(args, "no_crop", False) or getattr(args, "hide_panels", False):
         return False
     return cfg.crop_panels
 
 
+def _parse_csv(value: str | None) -> list[str] | None:
+    if not value:
+        return None
+    items = [s.strip() for s in value.split(",") if s.strip()]
+    return items or None
+
+
+def _display_override_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "only": _parse_csv(getattr(args, "only", None)),
+        "hide": _parse_csv(getattr(args, "hide", None)),
+        "fixed_frame": getattr(args, "fixed_frame", None),
+        "hide_panels": bool(getattr(args, "hide_panels", False)),
+    }
+
+
 def cmd_open(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
+    rviz_override: str | None = None
+    if args.auto_markers:
+        rviz_path, _ = resolve_target(args.target, cfg)
+        patched = apply_display_overrides(
+            load_rviz_yaml(rviz_path), ensure_marker_topic="/rvizcam/markers"
+        )
+        rviz_override = str(save_rviz_yaml(patched, get_shot_dir() / "active_view.rviz"))
     st = open_session(
         args.target,
         cfg,
@@ -63,9 +94,12 @@ def cmd_open(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         cwd_override=args.cwd,
         timeout=args.timeout,
         headless=args.headless,
+        software_gl=args.software_gl,
+        rviz_override=rviz_override,
     )
+    disp = f" display={st['display']}" if st.get("display") else ""
     print(
-        f"READY target={st['target']} pid={st['pid']} win={st.get('win') or 'none'}"
+        f"READY target={st['target']} pid={st['pid']} win={st.get('win') or 'none'}{disp}"
     )
     return 0
 
@@ -119,6 +153,7 @@ def cmd_look(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         backend_override=args.backend,
         launcher_override=_launcher_arg(args),
         crop_panels=_crop_flag(args, cfg),
+        **_display_override_kwargs(args),
     )
     print(p)
     return 0
@@ -141,6 +176,7 @@ def cmd_top(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         backend_override=args.backend,
         launcher_override=_launcher_arg(args),
         crop_panels=_crop_flag(args, cfg),
+        **_display_override_kwargs(args),
     )
     print(p)
     return 0
@@ -152,30 +188,39 @@ def cmd_orbit(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     st = load_state()
     focal = tuple(args.at)
     tiles = []
-    for yaw_deg in (0, 90, 180, 270):
-        p = apply_view_and_capture(
-            load_state() or st,
-            cfg,
-            view_mode="orbit",
-            view_params={
-                "focal_point": focal,
-                "distance": args.dist,
-                "yaw_deg": float(yaw_deg),
-                "pitch_deg": args.pitch,
-                "target_frame": args.frame,
-            },
-            backend_override=args.backend,
-            launcher_override=_launcher_arg(args),
-            crop_panels=_crop_flag(args, cfg),
-        )
-        with Image.open(p) as raw_im:
-            im = raw_im.convert("RGB").resize((640, 420), Image.Resampling.LANCZOS)
-        draw = ImageDraw.Draw(im)
-        label = f"{args.frame}  yaw={yaw_deg} deg"
-        box_w = max(210, 8 * len(label) + 16)
-        draw.rectangle((0, 0, box_w, 28), fill=(18, 22, 28))
-        draw.text((10, 7), label, fill=(245, 245, 245))
-        tiles.append(im)
+    ctx = (
+        contextlib.nullcontext(None)
+        if args.keep_frames
+        else tempfile.TemporaryDirectory(prefix="rvizcam_orbit_")
+    )
+    with ctx as tmpdir:
+        for i, yaw_deg in enumerate((0, 90, 180, 270)):
+            frame_out = str(Path(tmpdir) / f"tile_{i}.png") if tmpdir else None
+            p = apply_view_and_capture(
+                load_state() or st,
+                cfg,
+                view_mode="orbit",
+                view_params={
+                    "focal_point": focal,
+                    "distance": args.dist,
+                    "yaw_deg": float(yaw_deg),
+                    "pitch_deg": args.pitch,
+                    "target_frame": args.frame,
+                },
+                out_path=frame_out,
+                backend_override=args.backend,
+                launcher_override=_launcher_arg(args),
+                crop_panels=_crop_flag(args, cfg),
+                **_display_override_kwargs(args),
+            )
+            with Image.open(p) as raw_im:
+                im = raw_im.convert("RGB").resize((640, 420), Image.Resampling.LANCZOS)
+            draw = ImageDraw.Draw(im)
+            label = f"{args.frame}  yaw={yaw_deg} deg"
+            box_w = max(210, 8 * len(label) + 16)
+            draw.rectangle((0, 0, box_w, 28), fill=(18, 22, 28))
+            draw.text((10, 7), label, fill=(245, 245, 245))
+            tiles.append(im)
 
     sheet = Image.new("RGB", (1280, 840))
     for i, im in enumerate(tiles):
@@ -195,41 +240,64 @@ def cmd_spin(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     focal = tuple(args.at)
     n = max(4, args.steps)
     frames: list[str] = []
-    for i in range(n):
-        yaw_deg = 360.0 * i / n
-        p = apply_view_and_capture(
-            load_state() or st,
-            cfg,
-            view_mode="orbit",
-            view_params={
-                "focal_point": focal,
-                "distance": args.dist,
-                "yaw_deg": yaw_deg,
-                "pitch_deg": args.pitch,
-                "target_frame": args.frame,
-            },
-            backend_override=args.backend,
-            launcher_override=_launcher_arg(args),
-            crop_panels=_crop_flag(args, cfg),
-        )
-        frames.append(p)
+    ctx = (
+        contextlib.nullcontext(None)
+        if args.keep_frames
+        else tempfile.TemporaryDirectory(prefix="rvizcam_spin_")
+    )
+    with ctx as tmpdir:
+        for i in range(n):
+            yaw_deg = 360.0 * i / n
+            frame_out = str(Path(tmpdir) / f"frame_{i:03d}.png") if tmpdir else None
+            p = apply_view_and_capture(
+                load_state() or st,
+                cfg,
+                view_mode="orbit",
+                view_params={
+                    "focal_point": focal,
+                    "distance": args.dist,
+                    "yaw_deg": yaw_deg,
+                    "pitch_deg": args.pitch,
+                    "target_frame": args.frame,
+                },
+                out_path=frame_out,
+                backend_override=args.backend,
+                launcher_override=_launcher_arg(args),
+                crop_panels=_crop_flag(args, cfg),
+                **_display_override_kwargs(args),
+            )
+            frames.append(p)
 
-    shot_dir = get_shot_dir()
-    shot_dir.mkdir(parents=True, exist_ok=True)
-    outp = args.out or str(shot_dir / f"spin_{int(time.time())}.gif")
-    result = stitch_turntable(frames, outp, fps=args.fps, width=args.width)
+        shot_dir = get_shot_dir()
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        outp = args.out or str(shot_dir / f"spin_{int(time.time())}.gif")
+        result = stitch_turntable(frames, outp, fps=args.fps, width=args.width)
     print(result)
     return 0
 
 
 def cmd_shot(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     st = load_state()
-    p = capture(
-        st,
-        args.out,
-        backend_override=args.backend,
-        crop_panels=_crop_flag(args, cfg),
-    )
+    overrides = _display_override_kwargs(args)
+    if any(overrides.values()):
+        p = apply_view_and_capture(
+            st,
+            cfg,
+            view_mode="keep",
+            view_params={},
+            out_path=args.out,
+            backend_override=args.backend,
+            launcher_override=_launcher_arg(args),
+            crop_panels=_crop_flag(args, cfg),
+            **overrides,
+        )
+    else:
+        p = capture(
+            st,
+            args.out,
+            backend_override=args.backend,
+            crop_panels=_crop_flag(args, cfg),
+        )
     print(p)
     return 0
 
@@ -239,17 +307,21 @@ def cmd_reload(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     target = st.get("target") or st.get("rviz")
     if not target:
         sys.exit("rvizcam: no previous session to reload.")
+    cli_l = _launcher_arg(args)
+    launcher_ov = cli_l if cli_l is not None else st.get("launcher")
+    overrides = _display_override_kwargs(args)
     last_view = st.get("last_view")
-    if last_view:
+    if last_view or any(overrides.values()):
         p = apply_view_and_capture(
             st,
             cfg,
-            view_mode=last_view["mode"],
-            view_params=last_view["params"],
+            view_mode=last_view["mode"] if last_view else "keep",
+            view_params=last_view["params"] if last_view else {},
             out_path=args.out,
             backend_override=args.backend,
-            launcher_override=_launcher_arg(args),
+            launcher_override=launcher_ov,
             crop_panels=_crop_flag(args, cfg),
+            **overrides,
         )
         print(p)
         return 0
@@ -259,10 +331,11 @@ def cmd_reload(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         target,
         cfg,
         ws=ws,
-        launcher_override=_launcher_arg(args) or st.get("launcher"),
+        launcher_override=launcher_ov,
         backend_override=args.backend or st.get("backend"),
         cwd_override=st.get("cwd"),
         headless=bool(st.get("headless", False)),
+        software_gl=bool(st.get("software_gl", False)),
     )
     if args.out:
         print(capture(st2, args.out, backend_override=args.backend, crop_panels=_crop_flag(args, cfg)))
@@ -276,6 +349,7 @@ def cmd_batch(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     views = load_batch_spec(args.spec)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    overrides = _display_override_kwargs(args)
 
     for idx, v in enumerate(views):
         vname = str(v.get("name") or f"view_{idx:02d}")
@@ -324,6 +398,7 @@ def cmd_batch(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
             backend_override=args.backend,
             launcher_override=_launcher_arg(args),
             crop_panels=_crop_flag(args, cfg),
+            **overrides,
         )
         print(p)
     return 0
@@ -380,6 +455,7 @@ def cmd_goal(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         frame=_effective_frame(args.frame),
         topic=args.topic,
         launcher=_effective_launcher(args, cfg),
+        show_marker=args.show,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -393,6 +469,7 @@ def cmd_pose(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         frame=_effective_frame(args.frame),
         topic=args.topic,
         launcher=_effective_launcher(args, cfg),
+        show_marker=args.show,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -410,6 +487,7 @@ def cmd_marker(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
         color=args.color,
         label=args.label,
         clear=args.clear,
+        delete_id=args.delete,
         launcher=_effective_launcher(args, cfg),
     )
     print(json.dumps(res, indent=2))
@@ -422,11 +500,19 @@ def cmd_diff(args: argparse.Namespace, cfg: RvizcamConfig) -> int:
     return 0
 
 
+def _add_display_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--hide-panels", action="store_true", help="Hide RViz2 dock panels via YAML")
+    parser.add_argument("--only", default=None, help="Comma-separated display names to keep enabled")
+    parser.add_argument("--hide", default=None, help="Comma-separated display names to disable")
+    parser.add_argument("--fixed-frame", default=None, help="Override Global Options -> Fixed Frame")
+
+
 def _add_capture_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", help="Output file path")
     parser.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
     parser.add_argument("--launcher", default=None, help="Wrapper command prefix for rviz2")
     parser.add_argument("--no-crop", action="store_true", help="Disable RViz2 side-panel cropping")
+    _add_display_flags(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -436,6 +522,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"rvizcam {__version__}")
     ap.add_argument("--config", help="Path to custom config.toml")
+    ap.add_argument("--session", default=None, help="Named session (sets RVIZCAM_SESSION)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("open", help="Open RViz2 with a .rviz config or profile")
@@ -445,7 +532,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
     p.add_argument("--cwd", default=None, help="Working directory")
     p.add_argument("--timeout", type=float, default=25.0, help="Startup timeout in seconds")
-    p.add_argument("--headless", action="store_true", help="Run RViz2 under xvfb-run")
+    p.add_argument("--headless", action="store_true", help="Run RViz2 under a private Xvfb display")
+    p.add_argument("--software-gl", action="store_true", help="Set LIBGL_ALWAYS_SOFTWARE=1")
+    p.add_argument("--auto-markers", action="store_true", help="Ensure /rvizcam/markers display exists")
     p.set_defaults(fn=cmd_open)
 
     p = sub.add_parser("close", help="Close active RViz2 session")
@@ -481,6 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dist", type=float, default=8.0, help="Camera distance in meters")
     p.add_argument("--pitch", type=float, default=35.0, help="Elevation pitch in degrees")
     p.add_argument("--frame", default="<Fixed Frame>", help="Target TF frame (e.g. base_link)")
+    p.add_argument("--keep-frames", action="store_true", help="Keep intermediate frame PNGs")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_orbit)
 
@@ -492,6 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=12, help="Number of frames around 360 deg")
     p.add_argument("--fps", type=int, default=6, help="Output frames per second")
     p.add_argument("--width", type=int, default=800, help="Output width in pixels")
+    p.add_argument("--keep-frames", action="store_true", help="Keep intermediate frame PNGs")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_spin)
 
@@ -509,6 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=VALID_BACKENDS, default=None)
     p.add_argument("--launcher", default=None)
     p.add_argument("--no-crop", action="store_true")
+    _add_display_flags(p)
     p.set_defaults(fn=cmd_batch)
 
     p = sub.add_parser("diff", help="Create a 3-panel BEFORE | AFTER | DIFF HEATMAP comparison PNG")
@@ -543,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yaw", type=float, default=0.0, help="Goal yaw in degrees")
     p.add_argument("--frame", default=None, help="TF frame_id (default: active .rviz Fixed Frame or 'map')")
     p.add_argument("--topic", default="/goal_pose", help="ROS 2 PoseStamped topic")
+    p.add_argument("--show", action="store_true", help="Also publish an oriented ARROW marker")
     p.add_argument("--launcher", default=None, help="Wrapper command prefix for ros2")
     p.set_defaults(fn=cmd_goal)
 
@@ -552,6 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yaw", type=float, default=0.0, help="Initial pose yaw in degrees")
     p.add_argument("--frame", default=None, help="TF frame_id (default: active .rviz Fixed Frame or 'map')")
     p.add_argument("--topic", default="/initialpose", help="ROS 2 PoseWithCovarianceStamped topic")
+    p.add_argument("--show", action="store_true", help="Also publish an oriented ARROW marker")
     p.add_argument("--launcher", default=None, help="Wrapper command prefix for ros2")
     p.set_defaults(fn=cmd_pose)
 
@@ -566,6 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scale", type=float, default=0.25, help="Marker size in meters")
     p.add_argument("--label", default=None, help="Optional floating text label")
     p.add_argument("--clear", action="store_true", help="Clear all rvizcam markers (DELETEALL)")
+    p.add_argument("--delete", type=int, default=None, metavar="ID", help="Delete a single marker by ID")
     p.add_argument("--launcher", default=None, help="Wrapper command prefix for ros2")
     p.set_defaults(fn=cmd_marker)
 
@@ -575,10 +670,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg = load_config(Path(args.config).expanduser() if args.config else None)
     try:
+        if args.session:
+            os.environ["RVIZCAM_SESSION"] = args.session
+        cfg = load_config(Path(args.config).expanduser() if args.config else None)
         return int(args.fn(args, cfg) or 0)
-    except (FileNotFoundError, RuntimeError, TimeoutError, TypeError, ValueError) as exc:
+    except (
+        FileNotFoundError,
+        RuntimeError,
+        TimeoutError,
+        subprocess.TimeoutExpired,
+        TypeError,
+        ValueError,
+        OSError,
+        yaml.YAMLError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

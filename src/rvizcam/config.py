@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,10 @@ def get_cache_dir() -> Path:
 
 
 def get_state_file() -> Path:
+    session = os.environ.get("RVIZCAM_SESSION", "").strip()
+    if session:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", session).strip("._-") or "default"
+        return get_cache_dir() / "sessions" / f"{safe}.json"
     return get_cache_dir() / "state.json"
 
 

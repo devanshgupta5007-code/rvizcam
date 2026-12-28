@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from typing import Any
 
 from rvizcam import __version__
@@ -14,13 +16,14 @@ from rvizcam.check import audit_rviz
 from rvizcam.cli import main as rvizcam_cli_main
 from rvizcam.config import load_config, parse_cmd_value, resolve_target
 from rvizcam.rviz_yaml import extract_displays, get_fixed_frame, load_rviz_yaml
+from rvizcam.session import load_state
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "rvizcheck_audit",
-        "description": "Audit a .rviz config statically (and optionally live against ROS 2 topics, QoS reliability, and TF frames).",
+        "description": "Audit a .rviz config statically (and optionally live against ROS 2 topics, QoS, and TF frames).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -33,11 +36,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "rvizcam_list",
-        "description": "List fixed frame, displays, topics, and QoS policies from a .rviz file.",
+        "description": "List fixed frame, displays, topics, and QoS policies from a .rviz file (defaults to active session).",
         "inputSchema": {
             "type": "object",
             "properties": {"target": {"type": "string"}},
-            "required": ["target"],
         },
     },
     {
@@ -54,6 +56,41 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "rvizcam_status",
+        "description": "Return active RViz2 session status as JSON.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "rvizcam_reload",
+        "description": "Reload active RViz2 config and restore the last view.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"out": {"type": "string"}},
+        },
+    },
+    {
+        "name": "rvizcam_look",
+        "description": "Set RViz2 Orbit camera from (x, y, z) looking at target [tx, ty, tz] and capture PNG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number"},
+                "at": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "frame": {"type": "string", "default": "<Fixed Frame>"},
+                "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y", "z", "at"],
+        },
+    },
+    {
         "name": "rvizcam_top",
         "description": "Capture a top-down orthographic RViz2 view (ideal for SLAM maps and Nav2 costmaps).",
         "inputSchema": {
@@ -64,6 +101,7 @@ TOOLS: list[dict[str, Any]] = [
                 "scale": {"type": "number", "default": 40.0},
                 "frame": {"type": "string", "default": "<Fixed Frame>"},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
         },
     },
@@ -77,6 +115,7 @@ TOOLS: list[dict[str, Any]] = [
                 "pitch": {"type": "number", "default": 35.0},
                 "frame": {"type": "string", "default": "<Fixed Frame>"},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
         },
     },
@@ -85,7 +124,24 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Capture the current RViz2 viewport without changing the camera.",
         "inputSchema": {
             "type": "object",
-            "properties": {"out": {"type": "string"}},
+            "properties": {
+                "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rvizcam_diff",
+        "description": "Create a 3-panel BEFORE | AFTER | DIFF HEATMAP comparison PNG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before": {"type": "string"},
+                "after": {"type": "string"},
+                "out": {"type": "string"},
+                "amplify": {"type": "number", "default": 4.0},
+            },
+            "required": ["before", "after", "out"],
         },
     },
     {
@@ -164,8 +220,28 @@ TOOLS: list[dict[str, Any]] = [
 def _run_cli_captured(argv: list[str]) -> tuple[int, str]:
     buf = io.StringIO()
     with redirect_stdout(buf), redirect_stderr(buf):
-        rc = rvizcam_cli_main(argv)
+        try:
+            rc = rvizcam_cli_main(argv)
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                rc = exc.code
+            else:
+                if exc.code:
+                    buf.write(str(exc.code))
+                rc = 1
     return rc, buf.getvalue().strip()
+
+
+def _capture_result(rc: int, out: str, return_image: bool) -> dict[str, Any]:
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": out or ("OK" if rc == 0 else f"Exit {rc}")}
+    ]
+    if rc == 0 and return_image and out:
+        img_path = Path(out.splitlines()[-1].strip())
+        if img_path.is_file():
+            encoded = base64.b64encode(img_path.read_bytes()).decode("ascii")
+            content.append({"type": "image", "data": encoded, "mimeType": "image/png"})
+    return {"content": content, "isError": rc != 0}
 
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -185,7 +261,21 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "rvizcam_list":
         cfg = load_config()
-        rviz_path, _ = resolve_target(str(args["target"]), cfg)
+        target = args.get("target")
+        if target:
+            rviz_path, _ = resolve_target(str(target), cfg)
+        else:
+            rviz_path = load_state().get("rviz")
+        if not rviz_path:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "No active .rviz session. Pass 'target' or call rvizcam_open.",
+                    }
+                ],
+                "isError": True,
+            }
         data = load_rviz_yaml(rviz_path)
         payload = {
             "fixed_frame": get_fixed_frame(data),
@@ -203,12 +293,36 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False}
 
     argv: list[str]
+    return_image = False
     if name == "rvizcam_open":
         argv = ["open", str(args["target"])]
         if args.get("launcher"):
             argv.extend(["--launcher", str(args["launcher"])])
         if args.get("headless"):
             argv.append("--headless")
+    elif name == "rvizcam_status":
+        argv = ["status"]
+    elif name == "rvizcam_reload":
+        argv = ["reload"]
+        if args.get("out"):
+            argv.extend(["--out", str(args["out"])])
+    elif name == "rvizcam_look":
+        at = args["at"]
+        argv = [
+            "look",
+            str(args["x"]),
+            str(args["y"]),
+            str(args["z"]),
+            "--at",
+            str(at[0]),
+            str(at[1]),
+            str(at[2]),
+            "--frame",
+            str(args.get("frame", "<Fixed Frame>")),
+        ]
+        if args.get("out"):
+            argv.extend(["--out", str(args["out"])])
+        return_image = bool(args.get("return_image", False))
     elif name == "rvizcam_top":
         argv = [
             "top",
@@ -221,6 +335,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
+        return_image = bool(args.get("return_image", False))
     elif name == "rvizcam_orbit":
         argv = [
             "orbit",
@@ -233,10 +348,22 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
+        return_image = bool(args.get("return_image", False))
     elif name == "rvizcam_shot":
         argv = ["shot"]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
+        return_image = bool(args.get("return_image", False))
+    elif name == "rvizcam_diff":
+        argv = [
+            "diff",
+            str(args["before"]),
+            str(args["after"]),
+            "--out",
+            str(args["out"]),
+            "--amplify",
+            str(args.get("amplify", 4.0)),
+        ]
     elif name == "rvizcam_point":
         argv = ["point", str(args["x"]), str(args["y"]), str(args.get("z", 0.0))]
         if args.get("frame"):
@@ -279,10 +406,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
     rc, out = _run_cli_captured(argv)
-    return {
-        "content": [{"type": "text", "text": out or ("OK" if rc == 0 else f"Exit {rc}")}],
-        "isError": rc != 0,
-    }
+    return _capture_result(rc, out, return_image)
 
 
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -292,6 +416,8 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "notifications/initialized":
         return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -332,6 +458,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             msg = json.loads(line)
         except ValueError:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error"},
+            }
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
             continue
         resp = handle_request(msg)
         if resp is not None:

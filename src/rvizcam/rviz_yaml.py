@@ -70,15 +70,15 @@ def extract_displays(data: dict[str, Any]) -> list[RvizDisplay]:
     raw_displays = vm.get("Displays") or []
     out: list[RvizDisplay] = []
 
-    def _walk(items: list[Any]) -> None:
+    def _walk(items: list[Any], parent_enabled: bool = True) -> None:
         for item in items:
             if not isinstance(item, dict):
                 continue
             cls = str(item.get("Class") or "").strip()
             name = str(item.get("Name") or "").strip()
-            enabled = bool(item.get("Enabled", True))
+            enabled = parent_enabled and bool(item.get("Enabled", True))
             if cls.endswith("/Group") and isinstance(item.get("Displays"), list):
-                _walk(item["Displays"])
+                _walk(item["Displays"], parent_enabled=enabled)
                 continue
             topic, rel, dur = _extract_topic_and_qos(item)
             out.append(
@@ -96,6 +96,87 @@ def extract_displays(data: dict[str, Any]) -> list[RvizDisplay]:
     if isinstance(raw_displays, list):
         _walk(raw_displays)
     return out
+
+
+def apply_display_overrides(
+    data: dict[str, Any],
+    *,
+    only: list[str] | set[str] | None = None,
+    hide: list[str] | set[str] | None = None,
+    fixed_frame: str | None = None,
+    hide_panels: bool = False,
+    ensure_marker_topic: str | None = None,
+) -> dict[str, Any]:
+    """Return a deep copy with display filters, Fixed Frame, panel hiding, and marker injection."""
+    patched = copy.deepcopy(data)
+    vm = patched.setdefault("Visualization Manager", {})
+
+    if fixed_frame:
+        vm.setdefault("Global Options", {})["Fixed Frame"] = fixed_frame.strip()
+
+    if hide_panels:
+        patched["Panels"] = []
+
+    only_set = {s.strip().lower() for s in only if s.strip()} if only else None
+    hide_set = {s.strip().lower() for s in hide if s.strip()} if hide else set()
+
+    def _filter(items: list[Any]) -> bool:
+        any_enabled = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cls = str(item.get("Class") or "").strip()
+            name_l = str(item.get("Name") or "").strip().lower()
+            if cls.endswith("/Group") and isinstance(item.get("Displays"), list):
+                if name_l in hide_set:
+                    item["Enabled"] = False
+                    continue
+                child_on = _filter(item["Displays"])
+                if only_set is not None:
+                    item["Enabled"] = child_on
+                any_enabled = any_enabled or (bool(item.get("Enabled", True)) and child_on)
+                continue
+            if only_set is not None:
+                item["Enabled"] = name_l in only_set
+            if name_l in hide_set:
+                item["Enabled"] = False
+            any_enabled = any_enabled or bool(item.get("Enabled", True))
+        return any_enabled
+
+    raw_displays = vm.get("Displays")
+    if (only_set is not None or hide_set) and isinstance(raw_displays, list):
+        _filter(raw_displays)
+
+    if ensure_marker_topic:
+        topic = ensure_marker_topic.strip()
+        topic_norm = topic if topic.startswith("/") else f"/{topic}"
+        found = False
+        for disp in extract_displays(patched):
+            if disp.class_name in (
+                "rviz_default_plugins/Marker",
+                "rviz_default_plugins/MarkerArray",
+            ) and disp.topic in (topic, topic_norm):
+                disp.raw["Enabled"] = True
+                found = True
+                break
+        if not found:
+            vm.setdefault("Displays", []).append(
+                {
+                    "Class": "rviz_default_plugins/Marker",
+                    "Enabled": True,
+                    "Name": "rvizcam Markers",
+                    "Topic": {
+                        "Depth": 5,
+                        "Durability Policy": "Volatile",
+                        "History Policy": "Keep Last",
+                        "Reliability Policy": "Reliable",
+                        "Value": topic_norm,
+                    },
+                    "Value": True,
+                }
+            )
+
+    return patched
 
 
 def patch_orbit_view(
@@ -172,5 +253,5 @@ def camera_look_to_orbit(
     dist = math.sqrt(dx * dx + dy * dy + dz * dz) or 0.1
     horiz = math.hypot(dx, dy)
     yaw_deg = math.degrees(math.atan2(dy, dx))
-    pitch_deg = math.degrees(math.atan2(dz, horiz))
+    pitch_deg = max(-89.9, min(89.9, math.degrees(math.atan2(dz, horiz))))
     return tgt, dist, yaw_deg, pitch_deg

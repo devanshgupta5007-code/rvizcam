@@ -115,3 +115,56 @@ def test_cli_point_goal_pose_marker_and_mcp(tmp_path: Path, monkeypatch, capsys)
             }
         )
         assert called is not None and called["result"]["isError"] is False
+
+
+def test_publish_markers_errors_and_array():
+    import subprocess
+
+    from rvizcam.publish import (
+        publish_goal,
+        publish_initial_pose,
+        publish_marker,
+        publish_marker_array,
+        ros2_topic_pub,
+    )
+
+    arrow = build_marker_msg(1.0, 2.0, 0.0, "map", marker_type="arrow", yaw_deg=90.0)
+    assert arrow["type"] == 0
+    assert arrow["pose"]["orientation"]["z"] == pytest.approx(math.sin(math.pi / 4.0), abs=1e-5)
+
+    line = build_marker_msg(
+        0.0, 0.0, 0.0, "map", marker_type="line_strip", points=[(0.0, 0.0, 0.0), (1.0, 2.0, 0.0)]
+    )
+    assert line["type"] == 4
+    assert len(line["points"]) == 2
+
+    deleted = build_marker_msg(0.0, 0.0, 0.0, "map", delete_id=7)
+    assert deleted["action"] == 2 and deleted["id"] == 7
+
+    calls = []
+
+    def fake_pub(topic, msg_type, payload, **kwargs):
+        calls.append((topic, msg_type, payload))
+        return []
+
+    with patch("rvizcam.publish.ros2_topic_pub", side_effect=fake_pub):
+        publish_marker(1.0, 2.0, 0.0, marker_id=5, label="L5")
+        assert calls[1][2]["ns"] == "rvizcam_labels" and calls[1][2]["id"] == 5
+        publish_goal(2.0, 3.0, yaw_deg=90.0, show_marker=True)
+        assert calls[-1][2]["type"] == 0
+        publish_initial_pose(0.0, 0.0, yaw_deg=0.0, show_marker=True)
+        assert calls[-1][2]["type"] == 0
+        res_arr = publish_marker_array([arrow, line])
+        assert res_arr["count"] == 2 and calls[-1][1] == "visualization_msgs/msg/MarkerArray"
+
+    with (
+        patch("rvizcam.publish.subprocess.run", side_effect=subprocess.TimeoutExpired("ros2", 1.0)),
+        pytest.raises(RuntimeError, match="timed out"),
+    ):
+        ros2_topic_pub("/t", "std_msgs/msg/Empty", {})
+
+    with (
+        patch("rvizcam.publish.subprocess.run", side_effect=FileNotFoundError("no ros2")),
+        pytest.raises(RuntimeError, match="failed to invoke"),
+    ):
+        ros2_topic_pub("/t", "std_msgs/msg/Empty", {})
